@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-STE-50 v2.1.4.3 — RK4 EXPLICITE (z, ρ) AVEC MÉMOIRE PREISACH DISCRÈTE GELÉE PAR PAS
+STE-50 v2.2.0 (base v2.1.4.3) — RK4 EXPLICITE (z, ρ) AVEC MÉMOIRE PREISACH DISCRÈTE GELÉE PAR PAS
 
 Architecture et hypothèses explicites :
 - Intégration RK4 explicite des états continus (z, ρ) avec rétroaction du_eff/dt = du_ext/dt + η_u * dq/dt
@@ -20,9 +20,14 @@ import os
 import json
 import csv
 import hashlib
+import argparse
+import sys
+import warnings
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime
 import numpy as np
 
+__version__ = "2.2.0"
 TOL = 1e-12
 
 
@@ -413,6 +418,7 @@ def run_coupled_system(
     project=True,
     audit_each_step=True,
     projection_warn_threshold=1e-8,
+    memory_enabled=True,
 ):
     if not isinstance(n_steps, (int, np.integer)) or isinstance(n_steps, bool) or n_steps <= 0:
         raise ValueError("n_steps doit être un entier strictement positif.")
@@ -427,6 +433,8 @@ def run_coupled_system(
 
     dt = total_time / n_steps
     memory = MacroPhaseMemoryCoupled()
+    if not memory_enabled:
+        memory.weights[:] = 0.0  # neutralise la contribution Preisach
     rho = initial_bell_state()
     rho_ref = rho.copy()
     c_ops = excitation_operator_b(gamma=gamma)
@@ -471,9 +479,9 @@ def run_coupled_system(
         if project:
             rho_projected, projection_error = project_physical_rho(rho_raw)
             if projection_error > projection_warn_threshold:
-                print(
-                    f"AVERTISSEMENT : projection importante à l'étape {step}: "
-                    f"{projection_error:.3e}"
+                warnings.warn(
+                    f"projection importante à l'étape {step}: {projection_error:.3e}",
+                    RuntimeWarning,
                 )
         else:
             rho_projected = rho_raw
@@ -669,7 +677,7 @@ def export_results(result, out_dir="output"):
     np.save(rho_path, result["rho_final"])
 
     summary = {
-        "version": "STE-50 v2.1.4.3",
+        "version": f"STE-50 v{__version__}",
         "timestamp": timestamp,
         "integration_mode": "rk4_continuous_z_rho_with_discrete_frozen_preisach_per_step",
         "parameters": {
@@ -754,41 +762,108 @@ def export_results(result, out_dir="output"):
 
 
 # ======================================================================
-# 10. EXÉCUTION PRINCIPALE
+# 10. API PUBLIQUE STABLE (pour être importée par d'autres projets)
+#     Aucun print, aucune écriture de fichier à l'import.
 # ======================================================================
 
-if __name__ == "__main__":
-    print("=== STE-50 v2.1.4.3 — RK4 EXPLICITE (z, ρ) + PREISACH DISCRÈT GELÉ ===\n")
+@dataclass(frozen=True)
+class SteConfig:
+    total_time: float = 2.0
+    n_steps: int = 200
+    g_coupling: float = 0.25
+    eta_u: float = 0.1
+    gamma: float = 0.02
+    feedback_enabled: bool = True
+    memory_enabled: bool = True
+    project: bool = True
+    audit_each_step: bool = False
 
+
+def simulate(config=None, **overrides):
+    """Usage complet : renvoie le dictionnaire de run_coupled_system (historique inclus)."""
+    cfg = config if config is not None else SteConfig()
+    if overrides:
+        cfg = replace(cfg, **overrides)
+    return run_coupled_system(**asdict(cfg))
+
+
+def final_state(config=None, **overrides):
+    """Usage léger : renvoie (rho_final, métriques finales)."""
+    r = simulate(config, **overrides)
+    last = r["history"][-1]
+    keys = ("psi", "bell_survival", "purity", "mutual_information",
+            "mutual_information_normalized", "coherence_l1")
+    return r["rho_final"], {k: last[k] for k in keys}
+
+
+def test_regression_reference():
+    print("=== TEST RÉGRESSION (valeurs de référence v2.1.4.3) ===")
+    r = simulate()
+    last = r["history"][-1]
+    assert abs(last["psi"] - 0.560897) < 5e-6, last["psi"]
+    assert abs(r["z_final"] - (-0.464852)) < 5e-6, r["z_final"]
+    print("OK\n")
+
+
+def test_memory_toggle():
+    print("=== TEST INTERRUPTEUR MÉMOIRE ===")
+    a = simulate(total_time=8.0, n_steps=800)
+    b = simulate(total_time=8.0, n_steps=800, memory_enabled=False)
+    assert len(a["preisach_events"]) > 0
+    assert np.linalg.norm(a["rho_final"] - b["rho_final"]) > 1e-3
+    print("OK\n")
+
+
+def run_selftests():
     test_hamiltonian()
     test_phase_wrapping()
     test_lindblad_trace_preservation()
     test_no_feedback_reference()
-    feedback_stats = test_feedback_effect()
+    test_feedback_effect()
     test_full_reproducibility()
+    test_regression_reference()
+    test_memory_toggle()
+    return True
 
-    print("=== SIMULATION PRINCIPALE ===")
-    result = run_coupled_system(
-        total_time=2.0,
-        n_steps=200,
-        g_coupling=0.25,
-        eta_u=0.1,
-        gamma=0.02,
-        feedback_enabled=True,
-        project=True,
-        audit_each_step=True,
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=f"STE-50 v{__version__}")
+    p.add_argument("--time", type=float, default=2.0)
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--eta", type=float, default=0.1)
+    p.add_argument("--gamma", type=float, default=0.02)
+    p.add_argument("--g", type=float, default=0.25)
+    p.add_argument("--no-feedback", action="store_true")
+    p.add_argument("--no-memory", action="store_true")
+    p.add_argument("--no-project", action="store_true")
+    p.add_argument("--out", default=None, help="dossier d'export (sinon aucun fichier)")
+    p.add_argument("--selftest", action="store_true")
+    a = p.parse_args(argv)
+
+    if a.selftest:
+        run_selftests()
+        print("TOUS LES TESTS OK")
+        return 0
+
+    r = simulate(
+        total_time=a.time, n_steps=a.steps, eta_u=a.eta, gamma=a.gamma,
+        g_coupling=a.g, feedback_enabled=not a.no_feedback,
+        memory_enabled=not a.no_memory, project=not a.no_project,
     )
+    last = r["history"][-1]
+    print(json.dumps({
+        "version": __version__,
+        "psi": last["psi"],
+        "bell_survival": last["bell_survival"],
+        "purity": last["purity"],
+        "z_final": r["z_final"],
+        "preisach_events": len(r["preisach_events"]),
+        "n_invalid_raw": r["n_invalid_raw"],
+    }, indent=2))
+    if a.out:
+        export_results(r, out_dir=a.out)
+    return 0
 
-    last = result["history"][-1]
-    print(f"\nq final              : {last['q_end']:.6f}")
-    print(f"Psi final            : {last['psi']:.6f}")
-    print(f"z final              : {result['z_final']:.6f}")
-    print(f"Audits invalides     : {result['n_invalid_raw']}")
-    print(f"Événements Preisach  : {len(result['preisach_events'])}")
-    print(f"Écart Psi            : {feedback_stats['delta_psi']:.6e}")
-    print(f"Écart z              : {feedback_stats['delta_z']:.6e}")
-    print(f"Écart rho            : {feedback_stats['delta_rho']:.6e}")
 
-    export_results(result, out_dir="output")
-
-    print("\n=== FIN ===")
+if __name__ == "__main__":
+    sys.exit(main())
