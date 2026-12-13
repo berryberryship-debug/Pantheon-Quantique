@@ -1,461 +1,347 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 """
-================================================================================
-Benchmark de Téléportation Quantique Bipartite (2 Qubits) — Registre Strict 6 Qubits
-================================================================================
+Benchmark de téléportation quantique bipartite (2 qubits) — registre strict de 6 qubits.
 
-Description Physique :
-  Simulation ab initio d'un protocole standard de téléportation quantique pour
-  un état à 2 qubits (d = 4, registre global à exactement 6 qubits) :
-    - Qubits [0, 1] : Registre source de Charlie
-    - Qubits [2, 3] : Demi-paires EPR d'Alice
-    - Qubits [4, 5] : Demi-paires EPR de Bob (soumises au bruit d'environnement)
+Registre : [0,1] Charlie (source) | [2,3] Alice | [4,5] Bob (bruité).
+Bruit    : déphasage spatialement corrélé (GKSL), résolu exactement par un
+           multiplicateur de Schur de type Hadamard, converti en opérateurs de Kraus.
 
-  Le canal subit un bruit de phase spatialement corrélé modélisé par une équation
-  maîtresse GKSL et résolu exactement par multiplicateur de Hadamard-Schur.
+Améliorations par rapport à la version initiale
+  1. Les portes sont appliquées par contraction de tenseurs (aucune matrice 64x64
+     n'est construite) : même physique, nettement plus rapide.
+  2. Test indépendant : fidélité moyenne sur états de Haar (Monte-Carlo, avec score z)
+     comparée à la formule de Horodecki F = (d F_e + 1)/(d + 1). Le générateur
+     aléatoire, auparavant inutilisé, sert enfin.
+  3. Contrôles supplémentaires : cas c = -1 (autre DFS), monotonie en gamma,
+     tolérance de Choi relative, rejet d'entrées invalides élargi.
+  4. Interface : --seed, --samples, --sweep (tableau F_e en fonction de c), --json.
+  5. Validation de c plus stricte (pas de troncature silencieuse hors de [-1, 1]).
 
-Optimisation Numérique :
-  Aucun système ancillaire à 8 qubits n'est alloué. La caractérisation du superopérateur
-  de téléportation (matrice de Choi-Jamiołkowski effectif) est réalisée par tomographie
-  algébrique directe sur les unités matricielles E_ij du registre source (d = 4).
-
-Dépendances : numpy (>= 1.20) uniquement.
+Dépendances : numpy >= 1.20.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# =============================================================================
-# 0. CONSTANTES, ALGÈBRE DE PAULI ET PARAMÈTRES GLOBAUX
-# =============================================================================
-C_DTYPE = np.complex128
-F_DTYPE = np.float64
-N_QUBITS: int = 6       # Taille stricte du registre quantique
-DIM_TOTAL: int = 1 << N_QUBITS  # 64
-D_SYS: int = 4          # Dimension du système téléporté (2 qubits)
+# -----------------------------------------------------------------------------
+# 0. Constantes
+# -----------------------------------------------------------------------------
+C = np.complex128
+N_QUBITS = 6
+D_SYS = 4
+REAL_TOL = 1e-12
+PSD_TOL = 1e-11
 
-# Tolérances numériques QIT
-REAL_TOL: float = 1e-12
-PSD_TOL: float = 1e-11
-TRACE_TOL: float = 1e-10
+I2 = np.eye(2, dtype=C)
+X = np.array([[0, 1], [1, 0]], dtype=C)
+Y = np.array([[0, -1j], [1j, 0]], dtype=C)
+Z = np.array([[1, 0], [0, -1]], dtype=C)
+H = np.array([[1, 1], [1, -1]], dtype=C) / np.sqrt(2.0)
+CX = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=C)
+CZ = np.diag([1, 1, 1, -1]).astype(C)
 
-I2 = np.eye(2, dtype=C_DTYPE)
-SIGMA_X = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=C_DTYPE)
-SIGMA_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=C_DTYPE)
-SIGMA_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=C_DTYPE)
-HADAMARD = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=C_DTYPE) / np.sqrt(2.0)
-PROJ_0 = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=C_DTYPE)
-PROJ_1 = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=C_DTYPE)
+PAULI_1Q = [I2, X, Y, Z]
+PAULI_2Q = [np.kron(a, b) for a in PAULI_1Q for b in PAULI_1Q]
 
-PAULI_BASIS_1Q = [I2, SIGMA_X, SIGMA_Y, SIGMA_Z]
-PAULI_BASIS_2Q = [np.kron(a, b) for a in PAULI_BASIS_1Q for b in PAULI_BASIS_1Q]
-
-BINARY_SECTORS: List[Tuple[int, int]] = [(0, 0), (0, 1), (1, 0), (1, 1)]
-Z_EIGENVALUES = np.array([[1.0 - 2.0 * bit for bit in sector] for sector in BINARY_SECTORS])
-BELL_STATE_MAX = np.eye(D_SYS, dtype=C_DTYPE).reshape(D_SYS * D_SYS) / np.sqrt(D_SYS)
-
-# Verrouillage en lecture seule
-for _mat in [
-    I2, SIGMA_X, SIGMA_Y, SIGMA_Z, HADAMARD, PROJ_0, PROJ_1,
-    *PAULI_BASIS_2Q, Z_EIGENVALUES, BELL_STATE_MAX
-]:
-    _mat.flags.writeable = False
+# Valeurs propres de Z pour les secteurs |q1 q2> = 00, 01, 10, 11
+Z_EIG = np.array([[1.0 - 2.0 * b for b in s] for s in [(0, 0), (0, 1), (1, 0), (1, 1)]])
+BELL_MAX = np.eye(D_SYS, dtype=C).reshape(D_SYS * D_SYS) / np.sqrt(D_SYS)
 
 
-# =============================================================================
-# 1. VALIDATION ET UTILITAIRES NUMÉRIQUES
-# =============================================================================
-def _ensure_square(matrix: np.ndarray, name: str) -> np.ndarray:
-    arr = np.asarray(matrix, dtype=C_DTYPE)
-    if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
-        raise ValueError(f"Tenseur non carré pour {name} : {arr.shape}.")
-    return arr
+# -----------------------------------------------------------------------------
+# 1. Utilitaires
+# -----------------------------------------------------------------------------
+def hermitize(m: np.ndarray) -> np.ndarray:
+    return 0.5 * (m + m.conj().T)
 
 
-def _assert_finite(matrix: np.ndarray, name: str) -> None:
-    if not np.all(np.isfinite(matrix)):
-        raise FloatingPointError(f"NaN ou infini détecté dans {name}.")
+def apply_gate(rho: np.ndarray, u: np.ndarray, qubits: Sequence[int]) -> np.ndarray:
+    """rho (tenseur (2,)*12) -> U rho U^dagger, U agissant sur `qubits`."""
+    k = len(qubits)
+    ut = u.reshape((2,) * (2 * k))
+    rows = list(qubits)
+    cols = [q + N_QUBITS for q in qubits]
+    inner = list(range(k, 2 * k))
+    out = np.tensordot(ut, rho, axes=(inner, rows))
+    out = np.moveaxis(out, list(range(k)), rows)
+    out = np.tensordot(ut.conj(), out, axes=(inner, cols))
+    return np.moveaxis(out, list(range(k)), cols)
 
 
-def hermitize(matrix: np.ndarray) -> np.ndarray:
-    return 0.5 * (matrix + matrix.conj().T)
-
-
-def get_hermiticity_residual(matrix: np.ndarray) -> float:
-    return float(np.linalg.norm(matrix - matrix.conj().T))
-
-
-def get_trace_residual(matrix: np.ndarray, expected: complex = 1.0) -> float:
-    return float(abs(np.trace(matrix) - expected))
-
-
-def get_positivity_residual(matrix: np.ndarray) -> float:
-    min_eig = float(np.min(np.linalg.eigvalsh(hermitize(np.asarray(matrix, dtype=C_DTYPE)))))
-    return float(max(0.0, -min_eig)) if min_eig < -PSD_TOL else 0.0
-
-
-def validate_density_operator(
-    rho: np.ndarray,
-    dimension: Optional[int] = None,
-    name: str = "rho",
-    tolerance: float = TRACE_TOL,
-) -> np.ndarray:
-    rho = _ensure_square(rho, name)
-    _assert_finite(rho, name)
-    if dimension is not None and rho.shape != (dimension, dimension):
-        raise ValueError(f"Dimension invalide pour {name} : attendu {(dimension, dimension)}, reçu {rho.shape}.")
-    if get_hermiticity_residual(rho) > tolerance:
-        raise ValueError(f"Violation d'hermiticité pour {name} : résidu {get_hermiticity_residual(rho):.3e}.")
-    if get_trace_residual(rho) > tolerance:
-        raise ValueError(f"Défaut de trace pour {name} : résidu {get_trace_residual(rho):.3e}.")
-    if get_positivity_residual(rho) > 0.0:
-        raise ValueError(f"Spectre non positif pour {name} : violation {get_positivity_residual(rho):.3e}.")
-    return hermitize(rho)
-
-
-def validate_kraus_map(
-    kraus_set: Sequence[np.ndarray],
-    dimension: Optional[int] = None,
-    name: str = "kraus_set",
-    allow_empty: bool = False,
-) -> List[np.ndarray]:
-    if kraus_set is None:
-        raise ValueError(f"{name} ne peut pas être None.")
-    ops = list(kraus_set)
-    if len(ops) == 0:
-        if allow_empty:
-            return []
+def validate_kraus(ks: Sequence[np.ndarray], name: str = "kraus") -> List[np.ndarray]:
+    ops = [np.asarray(k, dtype=C) for k in ks]
+    if not ops:
         raise ValueError(f"{name} est vide.")
-    out = []
-    for idx, k in enumerate(ops):
-        k = np.asarray(k, dtype=C_DTYPE)
-        if k.ndim != 2 or k.shape[0] != k.shape[1]:
-            raise ValueError(f"{name}[{idx}] non carré : {k.shape}.")
-        if dimension is not None and k.shape != (dimension, dimension):
-            raise ValueError(f"{name}[{idx}] dimension {(dimension, dimension)} attendue ; reçu {k.shape}.")
-        _assert_finite(k, f"{name}[{idx}]")
-        out.append(k)
-    return out
+    for i, k in enumerate(ops):
+        if k.shape != (D_SYS, D_SYS):
+            raise ValueError(f"{name}[{i}] : forme {k.shape}, attendu {(D_SYS, D_SYS)}.")
+        if not np.all(np.isfinite(k)):
+            raise FloatingPointError(f"{name}[{i}] contient NaN/inf.")
+    return ops
 
 
-# =============================================================================
-# 2. GÉOMÉTRIE DU CIRCUIT SUR REGISTRE DE 6 QUBITS
-# =============================================================================
-def embed_operator_6q(ops: Dict[int, np.ndarray]) -> np.ndarray:
-    """Construit un opérateur global 64x64 sur le registre fixe de 6 qubits."""
-    for q, op in ops.items():
-        if not (0 <= q < N_QUBITS):
-            raise IndexError(f"Qubit {q} hors du registre à {N_QUBITS} qubits.")
-        if np.asarray(op).shape != (2, 2):
-            raise ValueError(f"Opérateur mono-qubit 2x2 requis pour qubit {q}.")
-    acc = np.array([[1.0]], dtype=C_DTYPE)
-    for q in range(N_QUBITS):
-        acc = np.kron(acc, ops.get(q, I2))
-    return acc
+def kraus_trace_error(ks: Sequence[np.ndarray]) -> float:
+    ops = validate_kraus(ks)
+    return float(np.linalg.norm(sum(k.conj().T @ k for k in ops) - np.eye(D_SYS)))
 
 
-def embed_block_operator_6q(block_4x4: np.ndarray, first_qubit: int) -> np.ndarray:
-    """Intègre un opérateur 4x4 agissant sur les qubits contigus (first, first+1)."""
-    if not (0 <= first_qubit <= N_QUBITS - 2):
-        raise IndexError(f"Insertion hors bornes : first={first_qubit}.")
-    block_4x4 = np.asarray(block_4x4, dtype=C_DTYPE)
-    if block_4x4.shape != (4, 4):
-        raise ValueError("Opérateur 4x4 requis.")
-    pre = 1 << first_qubit
-    post = 1 << (N_QUBITS - first_qubit - 2)
-    return np.kron(np.kron(np.eye(pre, dtype=C_DTYPE), block_4x4), np.eye(post, dtype=C_DTYPE))
-
-
-def controlled_gate_6q(ctrl: int, tgt: int, unitary_1q: np.ndarray) -> np.ndarray:
-    if ctrl == tgt:
-        raise ValueError("Contrôle et cible doivent différer.")
-    return embed_operator_6q({ctrl: PROJ_0}) + embed_operator_6q({ctrl: PROJ_1, tgt: unitary_1q})
-
-
-@lru_cache(maxsize=None)
-def get_cached_gate_6q(gate_type: str, a: int, b: Optional[int] = None) -> np.ndarray:
-    if gate_type == "H":
-        g = embed_operator_6q({a: HADAMARD})
-    elif gate_type in ("CX", "CZ"):
-        if b is None:
-            raise ValueError(f"Porte {gate_type} nécessite une cible.")
-        g = controlled_gate_6q(a, b, SIGMA_X if gate_type == "CX" else SIGMA_Z)
-    else:
-        raise ValueError(f"Porte non reconnue : {gate_type}")
-    g.flags.writeable = False
-    return g
-
-
-def evolve_6q(rho: np.ndarray, u_op: np.ndarray) -> np.ndarray:
-    return u_op @ rho @ u_op.conj().T
-
-
-# =============================================================================
-# 3. MODÈLE PHYSIQUE : DÉPHASAGE CORRÉLÉ ET KRAUS
-# =============================================================================
-def _check_gamma_c(gamma: float, correlation: float) -> float:
+# -----------------------------------------------------------------------------
+# 2. Modèle de bruit
+# -----------------------------------------------------------------------------
+def check_params(gamma: float, c: float) -> None:
     if not np.isfinite(gamma) or gamma < 0.0:
         raise ValueError(f"gamma >= 0 requis ; reçu {gamma}.")
-    if not np.isfinite(correlation) or abs(correlation) > 1.0 + REAL_TOL:
-        raise ValueError(f"c in [-1, 1] requis ; reçu {correlation}.")
-    return float(np.clip(correlation, -1.0, 1.0))
+    if not np.isfinite(c) or abs(c) > 1.0 + REAL_TOL:
+        raise ValueError(f"c dans [-1, 1] requis ; reçu {c}.")
 
 
-def build_dephasing_schur_multiplier(gamma: float, correlation: float) -> np.ndarray:
-    c = _check_gamma_c(gamma, correlation)
-    m = np.zeros((D_SYS, D_SYS), dtype=F_DTYPE)
-    for x in range(D_SYS):
-        for y in range(D_SYS):
-            diff = (Z_EIGENVALUES[y] - Z_EIGENVALUES[x]) / 2.0
-            m[x, y] = np.exp(-2.0 * gamma * (diff @ diff + 2.0 * c * diff[0] * diff[1]))
-    np.fill_diagonal(m, 1.0)
-    return m
+def dephasing_schur(gamma: float, c: float) -> np.ndarray:
+    """M_xy = exp(-2 gamma (|d|^2 + 2 c d0 d1)), d = (z_y - z_x)/2."""
+    check_params(gamma, c)
+    c = float(np.clip(c, -1.0, 1.0))
+    d = (Z_EIG[None, :, :] - Z_EIG[:, None, :]) / 2.0        # d[x, y, :]
+    q = (d ** 2).sum(-1) + 2.0 * c * d[..., 0] * d[..., 1]
+    return np.exp(-2.0 * gamma * q)
 
 
-def schur_to_kraus_map(schur_matrix: np.ndarray) -> List[np.ndarray]:
-    m = np.asarray(schur_matrix, dtype=F_DTYPE)
-    eigvals, eigvecs = np.linalg.eigh(m)
-    if eigvals.min() < -PSD_TOL:
-        raise ValueError(f"Schur non PSD : lambda_min = {eigvals.min():.3e}.")
-    return [
-        np.diag(np.sqrt(val) * eigvecs[:, idx]).astype(C_DTYPE)
-        for idx, val in enumerate(eigvals) if val > REAL_TOL
-    ]
+def schur_to_kraus(m: np.ndarray) -> List[np.ndarray]:
+    w, v = np.linalg.eigh(m)
+    if w.min() < -PSD_TOL:
+        raise ValueError(f"Schur non PSD : lambda_min = {w.min():.3e}.")
+    return [np.diag(np.sqrt(l) * v[:, i]).astype(C) for i, l in enumerate(w) if l > REAL_TOL]
 
 
-def make_kraus_channel(kraus_set: Sequence[np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
-    ks = validate_kraus_map(kraus_set, dimension=D_SYS)
-
-    def channel(rho: np.ndarray) -> np.ndarray:
-        out = np.zeros_like(rho, dtype=C_DTYPE)
-        for k in ks:
-            out += k @ rho @ k.conj().T
-        return out
-
-    return channel
+def kraus_channel(ks: Sequence[np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
+    ops = validate_kraus(ks)
+    return lambda rho: sum(k @ rho @ k.conj().T for k in ops)
 
 
-def compute_kraus_trace_error(kraus_set: Sequence[np.ndarray]) -> float:
-    ops = validate_kraus_map(kraus_set, dimension=D_SYS)
-    return float(np.linalg.norm(sum(k.conj().T @ k for k in ops) - np.eye(D_SYS, dtype=C_DTYPE)))
+# -----------------------------------------------------------------------------
+# 3. Protocole de téléportation (6 qubits, mesure différée)
+# -----------------------------------------------------------------------------
+def teleport(rho_in: np.ndarray, noise: Optional[Sequence[np.ndarray]] = None) -> np.ndarray:
+    rho_in = np.asarray(rho_in, dtype=C)
+    if rho_in.shape != (D_SYS, D_SYS):
+        raise ValueError(f"rho_in doit être 4x4 ; reçu {rho_in.shape}.")
+    if not np.all(np.isfinite(rho_in)):
+        raise FloatingPointError("rho_in contient NaN/inf.")
+
+    vac = np.zeros((16, 16), dtype=C)
+    vac[0, 0] = 1.0
+    rho = np.kron(rho_in, vac).reshape((2,) * (2 * N_QUBITS))
+
+    for a, b in ((2, 4), (3, 5)):                       # paires EPR
+        rho = apply_gate(rho, H, [a])
+        rho = apply_gate(rho, CX, [a, b])
+
+    if noise is not None:                               # bruit CPTP sur Bob
+        ks = validate_kraus(noise, "noise")
+        rho = sum(apply_gate(rho, k, [4, 5]) for k in ks)
+
+    for c, a in ((0, 2), (1, 3)):                       # mesure de Bell
+        rho = apply_gate(rho, CX, [c, a])
+        rho = apply_gate(rho, H, [c])
+
+    for c, a, b in ((0, 2, 4), (1, 3, 5)):              # corrections (différées)
+        rho = apply_gate(rho, CX, [a, b])
+        rho = apply_gate(rho, CZ, [c, b])
+
+    return np.einsum("iaib->ab", rho.reshape(16, 4, 16, 4))
 
 
-# =============================================================================
-# 4. PROTOCOLE DE TÉLÉPORTATION STRICTEMENT LIMITÉ À 6 QUBITS
-# =============================================================================
-def run_teleportation_channel_6q(
-    rho_charlie: np.ndarray,
-    noise_kraus_bob: Optional[Sequence[np.ndarray]] = None,
-) -> np.ndarray:
-    """
-    Applique le protocole complet sur 6 qubits :
-      Entrée : rho_charlie (4x4) sur les qubits [0, 1].
-      Les qubits [2, 3, 4, 5] sont initialisés dans |0000>.
-    """
-    rho_charlie = _ensure_square(rho_charlie, "rho_charlie")
-    if rho_charlie.shape != (D_SYS, D_SYS):
-        raise ValueError(f"rho_charlie doit être 4x4 ; reçu {rho_charlie.shape}.")
-
-    # Registre global : rho_charlie (x) |0000><0000|
-    ancilla_vac = np.zeros((16, 16), dtype=C_DTYPE)
-    ancilla_vac[0, 0] = 1.0
-    rho = np.kron(rho_charlie, ancilla_vac)
-
-    # 1. Paires EPR Alice [2,3] - Bob [4,5]
-    for a, b in ((2, 4), (3, 5)):
-        rho = evolve_6q(rho, get_cached_gate_6q("H", a))
-        rho = evolve_6q(rho, get_cached_gate_6q("CX", a, b))
-
-    # 2. Bruit CPTP sur Bob [4,5]
-    if noise_kraus_bob is not None:
-        validated_noise = validate_kraus_map(noise_kraus_bob, dimension=4, name="noise_kraus_bob")
-        rho = sum(evolve_6q(rho, embed_block_operator_6q(k, 4)) for k in validated_noise)
-
-    # 3. Mesure de Bell Charlie [0,1] - Alice [2,3]
-    for c, a in ((0, 2), (1, 3)):
-        rho = evolve_6q(rho, get_cached_gate_6q("CX", c, a))
-        rho = evolve_6q(rho, get_cached_gate_6q("H", c))
-
-    # 4. Corrections unitaires classiques sur Bob [4,5]
-    for c, a, b in ((0, 2, 4), (1, 3, 5)):
-        rho = evolve_6q(rho, get_cached_gate_6q("CX", a, b))
-        rho = evolve_6q(rho, get_cached_gate_6q("CZ", c, b))
-
-    # 5. Réduction : trace partielle sur Charlie et Alice (qubits 0..3)
-    # rho a la structure (dim_alice, dim_bob, dim_alice, dim_bob) avec dim=16
-    rho_out = np.einsum("iaib->ab", rho.reshape(16, 4, 16, 4))
-    return rho_out
+def choi_from_map(fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
+    """J = (1/d) sum_ij fn(|i><j|) (x) |i><j|  (tr J = 1 si fn est TP)."""
+    j = np.zeros((D_SYS ** 2, D_SYS ** 2), dtype=C)
+    for a in range(D_SYS):
+        for b in range(D_SYS):
+            e = np.zeros((D_SYS, D_SYS), dtype=C)
+            e[a, b] = 1.0
+            j += np.kron(fn(e), e)
+    return j / D_SYS
 
 
-def compute_teleportation_choi_6q(noise_kraus_bob: Optional[Sequence[np.ndarray]] = None) -> np.ndarray:
-    """
-    Reconstruit la matrice de Choi du protocole de téléportation sans dépasser 6 qubits :
-      J = (1 / d) * sum_{i,j} E_teleport(|i><j|) (x) |i><j|
-    """
-    choi_dim = D_SYS * D_SYS
-    j_mat = np.zeros((choi_dim, choi_dim), dtype=C_DTYPE)
-    for i in range(D_SYS):
-        for j in range(D_SYS):
-            e_ij = np.zeros((D_SYS, D_SYS), dtype=C_DTYPE)
-            e_ij[i, j] = 1.0
-            out_ij = run_teleportation_channel_6q(e_ij, noise_kraus_bob)
-            j_mat += np.kron(out_ij, e_ij)
-    return j_mat / float(D_SYS)
+def audit_choi(j: np.ndarray) -> Tuple[float, float]:
+    wmin = float(np.linalg.eigvalsh(hermitize(j)).min())
+    cp = max(0.0, -wmin) if wmin < -PSD_TOL else 0.0
+    ptr = np.einsum("aiaj->ij", j.reshape(D_SYS, D_SYS, D_SYS, D_SYS))
+    tp = float(np.linalg.norm(ptr - np.eye(D_SYS) / D_SYS))
+    return cp, tp
 
 
-# =============================================================================
-# 5. DUALITÉ DE CHOI ET FORMALISME DE PAULI
-# =============================================================================
-def compute_choi_matrix_standard(channel: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-    """Choi direct d'un superopérateur 4x4."""
-    j_mat = np.zeros((16, 16), dtype=C_DTYPE)
-    for i in range(D_SYS):
-        for j in range(D_SYS):
-            e_ij = np.zeros((D_SYS, D_SYS), dtype=C_DTYPE)
-            e_ij[i, j] = 1.0
-            j_mat += np.kron(channel(e_ij), e_ij)
-    return j_mat / float(D_SYS)
+def pauli_twirl(fn: Callable[[np.ndarray], np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
+    return lambda r: sum(p.conj().T @ fn(p @ r @ p.conj().T) @ p for p in PAULI_2Q) / 16.0
 
 
-def audit_choi_cptp(choi_mat: np.ndarray) -> Tuple[float, float]:
-    choi_mat = np.asarray(choi_mat, dtype=C_DTYPE)
-    w_min = float(np.linalg.eigvalsh(hermitize(choi_mat)).min())
-    cp_viol = max(0.0, -w_min) if w_min < -PSD_TOL else 0.0
-    partial_trace = np.einsum("aiaj->ij", choi_mat.reshape(D_SYS, D_SYS, D_SYS, D_SYS))
-    tp_err = float(np.linalg.norm(partial_trace - np.eye(D_SYS, dtype=C_DTYPE) / D_SYS))
-    return cp_viol, tp_err
+def entanglement_fidelity(j: np.ndarray) -> float:
+    return float(np.real(BELL_MAX.conj() @ j @ BELL_MAX))
 
 
-def pauli_twirl_channel(channel: Callable[[np.ndarray], np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
-    return lambda rho: sum(p.conj().T @ channel(p @ rho @ p.conj().T) @ p for p in PAULI_BASIS_2Q) / 16.0
+def horodecki(fe: float) -> float:
+    return (D_SYS * fe + 1.0) / (D_SYS + 1.0)
 
 
-def entanglement_fidelity(choi_mat: np.ndarray) -> float:
-    return float(np.real(BELL_STATE_MAX.conj() @ choi_mat @ BELL_STATE_MAX))
+def haar_state(rng: np.random.Generator) -> np.ndarray:
+    v = rng.normal(size=D_SYS) + 1j * rng.normal(size=D_SYS)
+    return (v / np.linalg.norm(v)).astype(C)
 
 
-def average_fidelity_horodecki(f_e: float) -> float:
-    return (D_SYS * f_e + 1.0) / (D_SYS + 1.0)
-
-
-# =============================================================================
-# 6. SUITE D'AUDIT SCIENTIFIQUE
-# =============================================================================
-class ScientificAuditSession:
-    def __init__(self) -> None:
+# -----------------------------------------------------------------------------
+# 4. Audit
+# -----------------------------------------------------------------------------
+class Audit:
+    def __init__(self, quiet: bool = False) -> None:
         self.records: List[Tuple[str, bool, float]] = []
+        self.quiet = quiet
 
     def check(self, desc: str, residual: float, tol: float = 1e-9) -> None:
         ok = bool(residual < tol)
-        self.records.append((desc, ok, residual))
-        status = "PASS" if ok else "FAIL"
-        print(f"  [{status}] {desc:<64} résidu = {residual:.2e}")
+        self.records.append((desc, ok, float(residual)))
+        if not self.quiet:
+            print(f"  [{'PASS' if ok else 'FAIL'}] {desc:<62} résidu = {residual:.2e}")
 
-    def assert_raises(self, exc: type, fn: Callable, *args, **kwargs) -> float:
+    @staticmethod
+    def raises(exc: type, fn: Callable, *a, **k) -> float:
         try:
-            fn(*args, **kwargs)
+            fn(*a, **k)
         except exc:
             return 0.0
         except Exception:
             return 1.0
         return 1.0
 
-    def summarize(self) -> int:
-        total = len(self.records)
-        passed = sum(1 for _, ok, _ in self.records if ok)
-        print("\n" + "=" * 80)
-        print(f" BILAN DE L'AUDIT (STRICT 6 QUBITS) : {passed}/{total} contrôles satisfaits.")
-        print("=" * 80)
-        return 0 if passed == total else 1
+    def summary(self) -> int:
+        ok = sum(1 for _, o, _ in self.records if o)
+        if not self.quiet:
+            print("\n" + "=" * 80)
+            print(f" BILAN : {ok}/{len(self.records)} contrôles satisfaits.")
+            print("=" * 80)
+        return 0 if ok == len(self.records) else 1
 
 
-def run_benchmark_6qubits(gamma: float, correlation: float) -> int:
-    audit = ScientificAuditSession()
-    rng = np.random.default_rng(20261211)
+def run_benchmark(gamma: float, c: float, seed: int, samples: int, quiet: bool = False) -> Tuple[int, Dict]:
+    au = Audit(quiet)
+    rng = np.random.default_rng(seed)
+    say = (lambda *a: None) if quiet else print
+    say("=" * 80)
+    say(f" TÉLÉPORTATION 2 QUBITS, REGISTRE 6 QUBITS | gamma = {gamma:.3f}, c = {c:.3f}, seed = {seed}")
+    say("=" * 80)
 
-    print("=" * 80)
-    print(f" BENCHMARK TÉLÉPORTATION QUANTIQUE (REGISTRE 6 QUBITS, DIM=64)")
-    print(f" Paramètres : gamma = {gamma:.3f}, corrélation c = {correlation:.3f}")
-    print("=" * 80)
+    say("\nA. Limite unitaire (sans bruit)")
+    bell = np.array([1, 0, 0, 1], dtype=C) / np.sqrt(2.0)
+    out = teleport(np.outer(bell, bell.conj()))
+    au.check("Fidélité état de Bell = 1", abs(np.real(bell.conj() @ out @ bell) - 1.0))
+    psi = haar_state(rng)
+    out = teleport(np.outer(psi, psi.conj()))
+    au.check("Fidélité état de Haar aléatoire = 1", abs(np.real(psi.conj() @ out @ psi) - 1.0))
 
-    # A. Téléportation balistique (sans bruit)
-    print("\nA. Téléportation Non-Bruitée (Limite Unitaire)")
-    psi_bell = np.array([1.0, 0.0, 0.0, 1.0], dtype=C_DTYPE) / np.sqrt(2.0)
-    rho_bell = np.outer(psi_bell, psi_bell.conj())
-    rho_out_ideal = run_teleportation_channel_6q(rho_bell, noise_kraus_bob=None)
-    fid_ideal = float(np.real(psi_bell.conj() @ rho_out_ideal @ psi_bell))
-    audit.check("Fidélité de transmission état de Bell (F = 1.0)", abs(fid_ideal - 1.0))
+    say("\nB. Canal de bruit corrélé sur Bob")
+    m = dephasing_schur(gamma, c)
+    ks = schur_to_kraus(m)
+    chan = kraus_channel(ks)
+    jn = choi_from_map(chan)
+    cp, tp = audit_choi(jn)
+    au.check("Schur : symétrique, diagonale = 1", np.linalg.norm(m - m.T) + np.linalg.norm(np.diag(m) - 1))
+    au.check("Kraus : TP", kraus_trace_error(ks))
+    au.check("Choi du bruit : CP", cp)
+    au.check("Choi du bruit : TP", tp)
 
-    # B. Construction du canal physique et validation CPTP
-    print("\nB. Canal de Bruit Corrélé sur Bob")
-    schur_mat = build_dephasing_schur_multiplier(gamma, correlation)
-    kraus_bob = schur_to_kraus_map(schur_mat)
-    channel_bob = make_kraus_channel(kraus_bob)
-    j_noise = compute_choi_matrix_standard(channel_bob)
-    cp_viol, tp_viol = audit_choi_cptp(j_noise)
-    audit.check("Opérateurs de Kraus de Bob : TP", compute_kraus_trace_error(kraus_bob))
-    audit.check("Matrice de Choi du bruit : CP", cp_viol)
-    audit.check("Matrice de Choi du bruit : TP", tp_viol)
+    say("\nC. Superopérateur effectif de téléportation")
+    jt = choi_from_map(lambda r: teleport(r, ks))
+    cp, tp = audit_choi(jt)
+    au.check("Téléportation : CP", cp)
+    au.check("Téléportation : TP", tp)
 
-    # C. Matrice de Choi du protocole de téléportation 6 qubits
-    print("\nC. Superopérateur Effectif de Téléportation (Tomographie 6 Qubits)")
-    j_teleport = compute_teleportation_choi_6q(kraus_bob)
-    cp_tele, tp_tele = audit_choi_cptp(j_teleport)
-    audit.check("Canal effectif de téléportation : CP", cp_tele)
-    audit.check("Canal effectif de téléportation : TP", tp_tele)
+    say("\nD. Twirl de Pauli et fidélités")
+    jw = choi_from_map(pauli_twirl(chan))
+    au.check("Choi(téléportation) == Choi(bruit twirlé)", np.linalg.norm(jt - jw))
+    fe = entanglement_fidelity(jt)
+    au.check("F_e mesuré == (1/16) sum M_xy", abs(fe - m.sum() / 16.0))
+    fbar = horodecki(fe)
+    seuil = 2.0 / (D_SYS + 1.0)
+    say(f"      -> F_e = {fe:.4f} | F_moy = {fbar:.4f} | seuil classique = {seuil:.4f}")
 
-    # D. Théorème du Twirl de Pauli & Fidélités
-    print("\nD. Équivalence Théorique du Twirl & Fidélités Analytiques")
-    j_twirl = compute_choi_matrix_standard(pauli_twirl_channel(channel_bob))
-    audit.check("Choi(téléportation 6q) == Choi(Pauli Twirl Bruit)", np.linalg.norm(j_teleport - j_twirl))
+    say("\nE. Vérification indépendante : fidélité moyenne sur états de Haar (Monte-Carlo)")
+    fids = np.empty(samples)
+    for s in range(samples):
+        p = haar_state(rng)
+        fids[s] = np.real(p.conj() @ teleport(np.outer(p, p.conj()), ks) @ p)
+    mean, sem = float(fids.mean()), float(fids.std(ddof=1) / np.sqrt(samples))
+    z = abs(mean - fbar) / max(sem, 1e-15)
+    say(f"      -> F_MC = {mean:.4f} ± {sem:.4f} | F_Horodecki = {fbar:.4f} | z = {z:.2f}")
+    au.check("Accord Monte-Carlo / Horodecki (z < 4)", z, tol=4.0)
 
-    f_e_tele = entanglement_fidelity(j_teleport)
-    f_e_analytic = float(schur_mat.sum() / 16.0)
-    audit.check("F_e mesuré == Formule exacte (1/16 sum M_xy)", abs(f_e_tele - f_e_analytic))
+    say("\nF. Sous-espaces sans décohérence (DFS) : canal direct vs téléportation")
+    say("      (le DFS protège la transmission directe, pas la téléportation :")
+    say("       le bruit sur la demi-paire EPR de Bob touche tout l'espace de Bob)")
+    for cc, label, vec in ((1.0, "c = +1, {|01>,|10>}", [0, 1, 1, 0]),
+                           (-1.0, "c = -1, {|00>,|11>}", [1, 0, 0, 1])):
+        kk = schur_to_kraus(dephasing_schur(gamma, cc))
+        v = np.array(vec, dtype=C) / np.sqrt(2.0)
+        r = np.outer(v, v.conj())
+        f_dir = float(np.real(v.conj() @ kraus_channel(kk)(r) @ v))
+        f_tel = float(np.real(v.conj() @ teleport(r, kk) @ v))
+        jk = choi_from_map(kraus_channel(kk))
+        w = [BELL_MAX.conj() @ np.kron(p, np.eye(D_SYS)).conj().T @ jk @ np.kron(p, np.eye(D_SYS)) @ BELL_MAX
+             for p in (PAULI_2Q[0], PAULI_2Q[15])]            # I et Z1Z2 : fixent l'état à une phase près
+        au.check(f"DFS, canal direct : F = 1 ({label})", abs(f_dir - 1.0))
+        au.check(f"DFS, téléportation : F = p_II + p_ZZ ({label})", abs(f_tel - float(np.real(sum(w)))))
+        say(f"      -> {label} : F_direct = {f_dir:.4f} | F_téléportation = {f_tel:.4f}")
 
-    f_bar = average_fidelity_horodecki(f_e_tele)
-    seuil_classique = 2.0 / (D_SYS + 1.0)  # Massar-Popescu d=4 : 0.4000
-    print(f"      -> F_e = {f_e_tele:.4f} | F_moy = {f_bar:.4f} | Seuil classique = {seuil_classique:.4f}")
+    say("\nG. Monotonie et garde-fous")
+    f_prev = 1.0 + 1e-12
+    mono = 0.0
+    for g in (0.0, 0.25, 0.5, 1.0, 2.0):
+        f_g = dephasing_schur(g, c).sum() / 16.0
+        mono = max(mono, f_g - f_prev)
+        f_prev = f_g
+    au.check("F_e décroît avec gamma", mono, tol=1e-12)
+    au.check("Rejet dimension != 4", au.raises(ValueError, teleport, np.eye(2)))
+    au.check("Rejet |c| > 1", au.raises(ValueError, dephasing_schur, 0.5, 2.0))
+    au.check("Rejet gamma < 0", au.raises(ValueError, dephasing_schur, -0.1, 0.5))
+    au.check("Rejet gamma NaN", au.raises(ValueError, dephasing_schur, float("nan"), 0.5))
+    au.check("Rejet Kraus de mauvaise forme", au.raises(ValueError, teleport, np.eye(4), [np.eye(2)]))
 
-    # E. Sous-Espace Invariant de Décohérence (DFS)
-    print("\nE. Protection DFS (Secteur Invariant {|01>, |10>})")
-    schur_c1 = build_dephasing_schur_multiplier(gamma, 1.0)
-    kraus_c1 = schur_to_kraus_map(schur_c1)
-    state_dfs = np.array([0.0, 1.0, 1.0, 0.0], dtype=C_DTYPE) / np.sqrt(2.0)
-    rho_dfs = np.outer(state_dfs, state_dfs.conj())
-    rho_dfs_out = run_teleportation_channel_6q(rho_dfs, noise_kraus_bob=kraus_c1)
-    fid_dfs = float(np.real(state_dfs.conj() @ rho_dfs_out @ state_dfs))
-    audit.check("Transmission DFS sans décohérence à corrélation c = 1", abs(fid_dfs - 1.0))
+    summary = {"gamma": gamma, "c": c, "F_e": fe, "F_avg": fbar, "F_MC": mean,
+               "F_MC_sem": sem, "classical_threshold": seuil,
+               "checks_passed": sum(1 for _, o, _ in au.records if o), "checks_total": len(au.records)}
+    return au.summary(), summary
 
-    # F. Tests de garde et robustesse
-    print("\nF. Robustesse et Rejet d'Entrées Invalides")
-    audit.check("Rejet dimension d!=4 pour Charlie", audit.assert_raises(ValueError, run_teleportation_channel_6q, np.eye(2)))
-    audit.check("Rejet corrélation non-physique c=2.0", audit.assert_raises(ValueError, build_dephasing_schur_multiplier, 0.5, 2.0))
 
-    return audit.summarize()
+def sweep(gamma: float) -> None:
+    print(f"\n Balayage de la corrélation (gamma = {gamma:.3f})")
+    print("   c      F_e      F_moy    > seuil classique (0.4)")
+    for c in np.linspace(-1.0, 1.0, 9):
+        fe = dephasing_schur(gamma, float(c)).sum() / 16.0
+        fb = horodecki(fe)
+        print(f" {c:+.2f}   {fe:.4f}   {fb:.4f}   {'oui' if fb > 0.4 else 'non'}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Benchmark QIT de Téléportation (Registre Strict 6 Qubits)",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument("--gamma", type=float, default=0.5, help="Taux de déphasage effectif")
-    parser.add_argument("--correlation", "-c", type=float, default=0.6, help="Facteur de corrélation spatiale")
-    args = parser.parse_args(argv)
-
+    ap = argparse.ArgumentParser(description="Benchmark de téléportation (6 qubits)",
+                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    ap.add_argument("--gamma", type=float, default=0.5, help="taux de déphasage")
+    ap.add_argument("--correlation", "-c", type=float, default=0.6, help="corrélation spatiale")
+    ap.add_argument("--seed", type=int, default=20261211, help="graine aléatoire")
+    ap.add_argument("--samples", type=int, default=300, help="états de Haar (Monte-Carlo)")
+    ap.add_argument("--sweep", action="store_true", help="tableau F_e en fonction de c")
+    ap.add_argument("--json", action="store_true", help="sortie JSON seule")
+    a = ap.parse_args(argv)
     try:
-        return run_benchmark_6qubits(gamma=args.gamma, correlation=args.correlation)
+        code, res = run_benchmark(a.gamma, a.correlation, a.seed, a.samples, quiet=a.json)
+        if a.json:
+            print(json.dumps(res, indent=2))
+        elif a.sweep:
+            sweep(a.gamma)
+        return code
     except Exception as exc:
-        print(f"\n[FATAL] Erreur d'exécution : {exc}", file=sys.stderr)
+        print(f"\n[FATAL] {type(exc).__name__} : {exc}", file=sys.stderr)
         return 2
 
 
