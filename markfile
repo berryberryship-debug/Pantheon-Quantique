@@ -1,0 +1,17 @@
+.PHONY: install test lint run clean
+
+install:
+	pip install -e ".[dev]"
+
+test:
+	pytest tests/ -v
+
+lint:
+	mypy src/
+	ruff check src/ tests/
+
+run:
+	qteleport --gamma 0.5 -c 0.6 --samples 1000
+
+clean:
+	rm -rf build/ dist/ *.egg-info/ .pytest_cache/ .mypy_cache/
